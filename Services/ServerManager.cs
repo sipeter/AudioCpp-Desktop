@@ -14,6 +14,7 @@ public sealed class ServerManager : IDisposable
 {
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(120) };
     private Process? _process;
+    private Process? _tempAsrProcess;
     private readonly object _lock = new();
 
     public event Action<string>? LogReceived;
@@ -298,6 +299,220 @@ public sealed class ServerManager : IDisposable
         return await resp.Content.ReadAsByteArrayAsync(ct);
     }
 
+    private static int GetFreeLocalPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    public sealed class TemporaryAsrSession : IDisposable
+    {
+        private readonly ServerManager _owner;
+        private readonly Process _process;
+        private readonly string _configPath;
+        private bool _disposed;
+
+        public int Port { get; }
+
+        internal TemporaryAsrSession(ServerManager owner, Process process, string configPath, int port)
+        {
+            _owner = owner;
+            _process = process;
+            _configPath = configPath;
+            Port = port;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _owner.CleanupTemporaryAsrProcess(_process, _configPath, silent: false);
+        }
+    }
+
+    private void CleanupTemporaryAsrProcess(Process? proc, string? configPath, bool silent)
+    {
+        lock (_lock)
+        {
+            if (proc is not null && ReferenceEquals(_tempAsrProcess, proc))
+            {
+                _tempAsrProcess = null;
+            }
+        }
+
+        if (proc is not null)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(1500);
+                }
+            }
+            catch
+            {
+                // Ignore cleanup exceptions
+            }
+            finally
+            {
+                try { proc.Dispose(); } catch { }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(configPath))
+        {
+            try
+            {
+                if (File.Exists(configPath)) File.Delete(configPath);
+            }
+            catch
+            {
+                // Ignore temp file cleanup errors
+            }
+        }
+
+        if (!silent)
+        {
+            LogReceived?.Invoke("[ASR] 临时语音识别实例已关闭并释放显存。");
+        }
+    }
+
+    public async Task<TemporaryAsrSession> StartTemporaryAsrSessionAsync(
+        string portableRoot,
+        string voiceDir,
+        GuiSettings settings,
+        InstalledModelInfo asrModel,
+        CancellationToken ct = default)
+    {
+        var exePath = Path.Combine(portableRoot, "bin", "audiocpp_server.exe");
+        if (!File.Exists(exePath))
+        {
+            throw new FileNotFoundException($"未找到服务程序: {exePath}");
+        }
+
+        var port = GetFreeLocalPort();
+        var voiceDirPosix = Path.GetFullPath(voiceDir).Replace('\\', '/');
+        Directory.CreateDirectory(voiceDir);
+
+        var configObj = new Dictionary<string, object>
+        {
+            ["host"] = "127.0.0.1",
+            ["port"] = port,
+            ["backend"] = settings.Backend,
+            ["device"] = 0,
+            ["threads"] = Math.Max(1, settings.Threads),
+            ["lazy_load"] = true,
+            ["max_loaded_models"] = 1,
+            ["ui"] = false,
+            ["ui_management"] = false,
+            ["voice_dir"] = voiceDirPosix,
+            ["models"] = new List<Dictionary<string, object>>
+            {
+                new()
+                {
+                    ["id"] = asrModel.Id,
+                    ["family"] = asrModel.Family,
+                    ["path"] = Path.GetFullPath(asrModel.FullPath).Replace('\\', '/'),
+                    ["task"] = asrModel.Task,
+                    ["mode"] = "offline",
+                    ["default_request_options"] = asrModel.DefaultRequestOptions
+                }
+            }
+        };
+
+        var configPath = Path.Combine(Path.GetTempPath(), $"audiocpp_asr_tmp_{Guid.NewGuid():N}.json");
+        var json = JsonSerializer.Serialize(configObj, new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(configPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+        var binDir = Path.Combine(portableRoot, "bin");
+        var psi = new ProcessStartInfo
+        {
+            FileName = exePath,
+            Arguments = $"--config \"{configPath}\"",
+            WorkingDirectory = portableRoot,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        var existingPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        psi.Environment["PATH"] = $"{binDir};{existingPath}";
+
+        var lastErrorLine = string.Empty;
+        var proc = new Process { StartInfo = psi };
+        proc.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is not null) LogReceived?.Invoke($"[ASR-TMP] {e.Data}");
+        };
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is not null)
+            {
+                lastErrorLine = e.Data;
+                LogReceived?.Invoke($"[ASR-TMP] {e.Data}");
+            }
+        };
+
+        LogReceived?.Invoke($"[ASR] 主服务未运行，正在后台启动临时 ASR 实例 ({asrModel.Id}, 后端={settings.Backend.ToUpperInvariant()}, 临时端口={port})...");
+
+        if (!proc.Start())
+        {
+            CleanupTemporaryAsrProcess(proc, configPath, silent: true);
+            throw new InvalidOperationException("无法启动临时 audiocpp_server.exe 实例。");
+        }
+
+        lock (_lock)
+        {
+            _tempAsrProcess = proc;
+        }
+
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+
+        var probeUrl = $"http://127.0.0.1:{port}/v1/models";
+        try
+        {
+            for (var i = 0; i < 30; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (proc.HasExited)
+                {
+                    var detail = string.IsNullOrWhiteSpace(lastErrorLine) ? $"exit code={proc.ExitCode}" : lastErrorLine;
+                    throw new InvalidOperationException($"临时 ASR 实例提前退出: {detail}");
+                }
+
+                try
+                {
+                    using var resp = await _http.GetAsync(probeUrl, ct);
+                    if ((int)resp.StatusCode < 500)
+                    {
+                        LogReceived?.Invoke($"[ASR] 临时 ASR 实例已就绪 (port={port})。");
+                        return new TemporaryAsrSession(this, proc, configPath, port);
+                    }
+                }
+                catch
+                {
+                    // Keep polling while server binds socket
+                }
+                await Task.Delay(500, ct);
+            }
+
+            throw new TimeoutException("临时 ASR 实例启动超时，请查看底部实时服务日志。");
+        }
+        catch
+        {
+            CleanupTemporaryAsrProcess(proc, configPath, silent: true);
+            throw;
+        }
+    }
+
     public async Task<string> TranscribeWavAsync(int port, string asrModelId, string wavPath, CancellationToken ct = default)
     {
         using var form = new MultipartFormDataContent();
@@ -332,6 +547,16 @@ public sealed class ServerManager : IDisposable
     public void Dispose()
     {
         Stop(silent: true);
+        Process? tempProc;
+        lock (_lock)
+        {
+            tempProc = _tempAsrProcess;
+            _tempAsrProcess = null;
+        }
+        if (tempProc is not null)
+        {
+            CleanupTemporaryAsrProcess(tempProc, null, silent: true);
+        }
         _http.Dispose();
     }
 }

@@ -70,6 +70,7 @@
   "voices.save": "💾 保存文本",
   "voices.asr_label": "ASR:",
   "voices.transcribe_empty": "✨ 识别空白文本",
+  "voices.transcribing": "⏳ 识别中...",
   "voices.change_dir": "更换目录...",
   "voices.open_dir": "打开",
   "voices.col_name": "音色名 (文件名)",

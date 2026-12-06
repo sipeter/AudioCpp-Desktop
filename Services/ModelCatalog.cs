@@ -128,6 +128,8 @@ public static class ModelCatalog
         var results = new List<InstalledModelInfo>();
         if (!Directory.Exists(modelsDir)) return results;
 
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var file in Directory.GetFiles(modelsDir, "*.gguf", SearchOption.TopDirectoryOnly).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
         {
             var fileName = Path.GetFileName(file);
@@ -141,6 +143,16 @@ public static class ModelCatalog
             {
                 id = "m5-clone"; family = "m5_tts"; task = "clon";
                 opts = new Dictionary<string, object> { ["language"] = "zh", ["seed"] = 2026 };
+            }
+            else if (lower.Contains("qwen3-asr") || lower.Contains("qwen3_asr") || (lower.Contains("qwen3") && lower.Contains("asr")))
+            {
+                id = "qwen3-asr"; family = "qwen3_asr"; task = "asr";
+                opts = new Dictionary<string, object>();
+            }
+            else if (lower.Contains("fun-asr-nano") || lower.Contains("fun_asr_nano"))
+            {
+                id = "fun-asr-nano"; family = "fun_asr_nano"; task = "asr";
+                opts = new Dictionary<string, object>();
             }
             else if (lower.Contains("qwen3") && lower.Contains("voicedesign"))
             {
@@ -186,18 +198,8 @@ public static class ModelCatalog
             {
                 id = "breeze-tts"; family = "breeze_tts"; task = "tts";
             }
-            else if (lower.Contains("fun-asr-nano") || lower.Contains("fun_asr_nano"))
-            {
-                id = "fun-asr-nano"; family = "fun_asr_nano"; task = "asr";
-                opts = new Dictionary<string, object>();
-            }
-            else if (lower.Contains("qwen3-asr") || lower.Contains("qwen3_asr"))
-            {
-                id = "qwen3-asr"; family = "qwen3_asr"; task = "asr";
-                opts = new Dictionary<string, object>();
-            }
 
-            if (id is not null && family is not null)
+            if (id is not null && family is not null && seenIds.Add(id))
             {
                 results.Add(new InstalledModelInfo
                 {

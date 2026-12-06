@@ -70,6 +70,7 @@
   "voices.save": "💾 Save",
   "voices.asr_label": "ASR:",
   "voices.transcribe_empty": "✨ Auto-Transcribe",
+  "voices.transcribing": "⏳ Transcribing...",
   "voices.change_dir": "Folder...",
   "voices.open_dir": "Open",
   "voices.col_name": "Voice Name",

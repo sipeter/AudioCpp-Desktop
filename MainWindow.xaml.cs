@@ -32,6 +32,7 @@ public partial class MainWindow : Window
     private Forms.ToolStripMenuItem? _trayExitItem;
     private bool _forceExit;
     private bool _isShuttingDown;
+    private bool _isTranscribing;
     private bool _initializing = true;
     private string _lastDefaultTestText = string.Empty;
 
@@ -709,6 +710,8 @@ public partial class MainWindow : Window
 
     private async Task TranscribeVoicesAsync(List<VoiceItem> targets)
     {
+        if (_isTranscribing) return;
+
         var asrModel = CmbAsrModel.SelectedItem as string;
         if (string.IsNullOrWhiteSpace(asrModel))
         {
@@ -716,20 +719,42 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!_server.IsRunning)
+        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir))
         {
-            System.Windows.MessageBox.Show(L10n.Get("msg.asr_start_server"), L10n.Get("msg.server_stopped_title"), MessageBoxButton.OK, MessageBoxImage.Information);
+            System.Windows.MessageBox.Show(L10n.Get("msg.select_root_first"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
+        var asrInfo = _installedModels.FirstOrDefault(m => string.Equals(m.Id, asrModel, StringComparison.OrdinalIgnoreCase));
+        if (asrInfo is null)
+        {
+            System.Windows.MessageBox.Show(L10n.Get("msg.no_asr_body"), L10n.Get("msg.no_asr_title"), MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        ReadSettingsFromUi();
+        _isTranscribing = true;
         BtnTranscribeEmpty.IsEnabled = false;
+        BtnTranscribeEmpty.Content = L10n.Get("voices.transcribing");
         var okCount = 0;
+        ServerManager.TemporaryAsrSession? tempSession = null;
         try
         {
+            int targetPort;
+            if (_server.IsRunning)
+            {
+                targetPort = _settings.Port;
+            }
+            else
+            {
+                tempSession = await _server.StartTemporaryAsrSessionAsync(_settings.PortableRootDir, ActiveVoiceDir, _settings, asrInfo);
+                targetPort = tempSession.Port;
+            }
+
             foreach (var v in targets)
             {
                 AppendLog($"[ASR] Transcribing {v.Name} with {asrModel}...");
-                var text = await _server.TranscribeWavAsync(_settings.Port, asrModel, v.FilePath);
+                var text = await _server.TranscribeWavAsync(targetPort, asrModel, v.FilePath);
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     v.PromptText = text;
@@ -750,7 +775,10 @@ public partial class MainWindow : Window
         }
         finally
         {
+            tempSession?.Dispose();
+            _isTranscribing = false;
             BtnTranscribeEmpty.IsEnabled = true;
+            BtnTranscribeEmpty.Content = L10n.Get("voices.transcribe_empty");
         }
     }
 
