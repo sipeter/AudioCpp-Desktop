@@ -39,6 +39,13 @@
 - Added single-instance protection using a named mutex and named activation event: launching a second instance no longer creates a duplicate window, shows a clear notice, and activates/restores the existing main window (including when minimized to tray), with a log entry for the duplicate launch attempt.
 - Added environment-variable based `audiocpp_server.exe` discovery: `AUDIOCPP_SERVER_PATH` (exe path or its folder) and `AUDIOCPP_ROOT` / `AUDIOCPP_HOME` (runtime root directory), taking priority over the saved UI folder and auto-detection; supports both `<root>\bin\audiocpp_server.exe` and `<root>\audiocpp_server.exe` layouts.
 - Added reference type classification to the TTS tab: catalog snapshot and online refresh now include `speaker_reference`, `built_in_voices` and `voice_design` capability flags, the TTS table adds a Reference Type column and filter (Cross-lingual clone, Reference-audio clone, Built-in voices, Voice design, No reference voice), and multi-capability models are shown combined (e.g. "Cross-lingual clone / Built-in voices").
+## 0.1.2
+
+- 修复顶部栏在路径较长或缺失推理引擎提示时，「选择目录...」和「刷新」按钮被挤出可视区的问题，并补充悬停完整路径提示。
+- 优化未找到 `bin\audiocpp_server.exe` 时的引导提示，明确指引首次用户下载 AllInOne 整合包或手动指定运行目录。
+
+- Fixed an issue where the "Browse..." and "Refresh" buttons in the header bar could be clipped off-screen when displaying long paths or missing-engine messages, and added a full-text tooltip.
+- Clarified the missing `bin\audiocpp_server.exe` prompt to guide first-time users to extract the AllInOne package or select the runtime folder.
 
 ## 0.1.1
 

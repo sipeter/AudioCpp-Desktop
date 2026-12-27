@@ -138,7 +138,7 @@
   "msg.slot_unloaded": "[SLOT] {1} loaded limit {2} exceeded; unloaded model: {0}",
   "msg.already_running": "AudioCpp Desktop is already running. The existing window has been activated.\n\nOnly one instance is allowed at a time; no need to launch it again.",
   "msg.activated_existing": "[INFO] Another launch was detected; activated the existing window.",
-  "msg.root_not_found": "audiocpp_server.exe was not found (in bin\\ or the runtime root). Click 'Browse...' or set AUDIOCPP_ROOT / AUDIOCPP_SERVER_PATH.",
+  "msg.root_not_found": "audiocpp_server.exe was not found — extract the AllInOne package, click 'Browse...', or set AUDIOCPP_ROOT / AUDIOCPP_SERVER_PATH.",
   "msg.select_root_first": "Please select a valid audio.cpp runtime folder first.",
   "msg.browse_root": "Select the audio.cpp runtime folder (standard layout: bin\\audiocpp_server.exe)",
   "msg.invalid_root": "audiocpp_server.exe was not found in the selected folder.",
