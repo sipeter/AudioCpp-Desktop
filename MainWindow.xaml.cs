@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Media;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -51,12 +52,26 @@ public partial class MainWindow : Window
     private readonly ListCollectionView? _recommendedCatalogView;
     private readonly ListCollectionView? _ttsCatalogView;
     private readonly ListCollectionView? _asrCatalogView;
-    // 记录本次启动实际采用的环境变量运行目录，用于在日志中提示来源
-    private string? _environmentRoot;
+    // 当前生效的模型/参考音频目录与路径输入框显示值（用于区分自动解析结果与用户手工编辑）
+    private string _activeModelsDir = string.Empty;
+    private string _activeVoiceDir = string.Empty;
+    private string _displayedModelsDir = string.Empty;
+    private string _displayedVoiceDir = string.Empty;
+    private bool _updatingPathInputs;
+    private string _loggedScanSignature = string.Empty;
+    private bool _compactLayout;
+    // 触控交互状态：触控期间隐藏指针，全部手指抬起后短暂延时再恢复鼠标指针
+    private readonly HashSet<int> _activeTouchIds = [];
+    private readonly System.Windows.Threading.DispatcherTimer _touchCursorRestoreTimer = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(180)
+    };
+    private bool _touchCursorHidden;
 
     public MainWindow()
     {
         InitializeComponent();
+        InitTouchInteraction();
         // 为内置推荐 / TTS / ASR 三个列表分别创建视图，并绑定到各自 DataGrid
         _recommendedCatalogView = new ListCollectionView(_catalog);
         _ttsCatalogView = new ListCollectionView(_catalog);
@@ -85,13 +100,25 @@ public partial class MainWindow : Window
         InitTrayIcon();
         ApplySettingsToUi();
         ApplyLanguage();
+        ApplyResponsiveLayout(Width, Height);
         _initializing = false;
 
         RefreshWorkspaceState();
         AppendLog(L10n.Get("msg.ready"));
-        if (!string.IsNullOrWhiteSpace(_environmentRoot))
+        var envServerRoot = ServerManager.DetectEnvironmentPortableRoot();
+        if (!string.IsNullOrWhiteSpace(envServerRoot))
         {
-            AppendLog(L10n.Format("msg.runtime_from_env", _environmentRoot));
+            AppendLog(L10n.Format("msg.runtime_from_env", envServerRoot));
+        }
+        var envModelsDir = ServerManager.DetectEnvironmentModelsDir();
+        if (!string.IsNullOrWhiteSpace(envModelsDir))
+        {
+            AppendLog(L10n.Format("msg.models_dir_from_env", envModelsDir));
+        }
+        var envVoiceDir = ServerManager.DetectEnvironmentVoiceDir();
+        if (!string.IsNullOrWhiteSpace(envVoiceDir))
+        {
+            AppendLog(L10n.Format("msg.voice_dir_from_env", envVoiceDir));
         }
         Loaded += async (_, _) => await RefreshCatalogAsync(force: false);
     }
@@ -186,6 +213,8 @@ public partial class MainWindow : Window
         LblPhoneConnect.Text = L10n.Get("api.title");
         LblLanUrl.Text = L10n.Get("api.lan_url");
         BtnCopyLanUrl.Content = L10n.Get("api.copy_url");
+        LblLanUrlIpv6.Text = L10n.Get("api.lan_url_ipv6");
+        BtnCopyLanUrlIpv6.Content = L10n.Get("api.copy_url");
         LblModelChipsHint.Text = L10n.Get("api.chips_hint");
         NoModelsHint.Text = L10n.Get("api.no_models_hint");
 
@@ -224,6 +253,8 @@ public partial class MainWindow : Window
         CbiRefDesign.Content = L10n.Get("models.ref_design");
         CbiRefNone.Content = L10n.Get("models.ref_none");
         UpdateCatalogStatusText();
+        LblModelsDir.Text = L10n.Get("models.dir_path_label");
+        BtnScanModelsDir.Content = L10n.Get("models.scan_dir");
         BtnBrowseModelsDir.Content = L10n.Get("models.change_dir");
         BtnOpenModelsDir.Content = L10n.Get("models.open_dir");
         BtnRefreshModels.Content = L10n.Get("header.refresh");
@@ -262,6 +293,8 @@ public partial class MainWindow : Window
         BtnSavePrompts.Content = L10n.Get("voices.save");
         LblAsrModel.Text = L10n.Get("voices.asr_label");
         BtnTranscribeEmpty.Content = L10n.Get("voices.transcribe_empty");
+        LblVoiceDir.Text = L10n.Get("voices.dir_path_label");
+        BtnScanVoiceDir.Content = L10n.Get("voices.scan_dir");
         BtnBrowseVoiceDir.Content = L10n.Get("voices.change_dir");
         BtnOpenVoiceDir.Content = L10n.Get("voices.open_dir");
         BtnRefreshVoices.Content = L10n.Get("header.refresh");
@@ -350,6 +383,208 @@ public partial class MainWindow : Window
         ExitCompletely();
     }
 
+    private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveLayout(e.NewSize.Width, e.NewSize.Height);
+    }
+
+    private void InitTouchInteraction()
+    {
+        PreviewTouchDown += Window_PreviewTouchDown;
+        PreviewTouchMove += Window_PreviewTouchMove;
+        PreviewTouchUp += Window_PreviewTouchUp;
+        PreviewStylusMove += Window_PreviewStylusMove;
+        PreviewStylusUp += Window_PreviewStylusUp;
+        PreviewMouseMove += Window_PreviewMouseMove;
+        // 同时监听全局 Touch.FrameReported，覆盖 ComboBox 弹出层等独立视觉树中的触控
+        System.Windows.Input.Touch.FrameReported += OnTouchFrameReported;
+        _touchCursorRestoreTimer.Tick += (_, _) =>
+        {
+            if (_activeTouchIds.Count > 0) return;
+            _touchCursorRestoreTimer.Stop();
+            ReleaseTouchCursor();
+        };
+        Deactivated += (_, _) =>
+        {
+            // 窗口失去焦点时清理触控状态，避免指针一直保持隐藏
+            _activeTouchIds.Clear();
+            _touchCursorRestoreTimer.Stop();
+            ReleaseTouchCursor();
+        };
+    }
+
+    private void OnTouchFrameReported(object? sender, System.Windows.Input.TouchFrameEventArgs e)
+    {
+        try
+        {
+            var points = e.GetTouchPoints(null);
+            if (points is null || points.Count == 0) return;
+            foreach (System.Windows.Input.TouchPoint point in points)
+            {
+                var id = point.TouchDevice.Id;
+                if (point.Action == System.Windows.Input.TouchAction.Down || point.Action == System.Windows.Input.TouchAction.Move)
+                {
+                    _activeTouchIds.Add(id);
+                    HideTouchCursor();
+                }
+                else if (point.Action == System.Windows.Input.TouchAction.Up)
+                {
+                    _activeTouchIds.Remove(id);
+                }
+            }
+            if (_activeTouchIds.Count == 0 && points.Count > 0)
+            {
+                ScheduleTouchCursorRestore();
+            }
+        }
+        catch
+        {
+            // 个别触摸设备报告异常时不影响正常界面操作
+        }
+    }
+
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr SetCursor(IntPtr hCursor);
+
+    [LibraryImport("user32.dll", EntryPoint = "LoadCursorW")]
+    private static partial IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
+
+    private const int IdcArrow = 32512;
+
+    private void Window_PreviewTouchDown(object? sender, System.Windows.Input.TouchEventArgs e)
+    {
+        _activeTouchIds.Add(e.TouchDevice.Id);
+        HideTouchCursor();
+    }
+
+    private void Window_PreviewTouchMove(object? sender, System.Windows.Input.TouchEventArgs e)
+    {
+        // 触摸移动（含滚动/拖动）期间持续隐藏指针
+        _activeTouchIds.Add(e.TouchDevice.Id);
+        HideTouchCursor();
+    }
+
+    private void Window_PreviewTouchUp(object? sender, System.Windows.Input.TouchEventArgs e)
+    {
+        _activeTouchIds.Remove(e.TouchDevice.Id);
+        if (_activeTouchIds.Count == 0)
+        {
+            ScheduleTouchCursorRestore();
+        }
+    }
+
+    private void Window_PreviewStylusMove(object sender, System.Windows.Input.StylusEventArgs e)
+    {
+        if (IsTouchStylus(e.StylusDevice))
+        {
+            HideTouchCursor();
+        }
+    }
+
+    private void Window_PreviewStylusUp(object sender, System.Windows.Input.StylusEventArgs e)
+    {
+        if (IsTouchStylus(e.StylusDevice) && _activeTouchIds.Count == 0)
+        {
+            ScheduleTouchCursorRestore();
+        }
+    }
+
+    private void Window_PreviewMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (IsTouchStylus(e.StylusDevice))
+        {
+            HideTouchCursor();
+            return;
+        }
+        if (e.StylusDevice is null && _activeTouchIds.Count == 0 && _touchCursorHidden)
+        {
+            // 物理鼠标重新移动时立即恢复常规指针与悬停反馈
+            _touchCursorRestoreTimer.Stop();
+            ReleaseTouchCursor();
+        }
+    }
+
+    private static bool IsTouchStylus(System.Windows.Input.StylusDevice? stylus)
+    {
+        try
+        {
+            return stylus?.TabletDevice?.Type == System.Windows.Input.TabletDeviceType.Touch;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void HideTouchCursor()
+    {
+        _touchCursorRestoreTimer.Stop();
+        if (_touchCursorHidden) return;
+        System.Windows.Input.Mouse.OverrideCursor = System.Windows.Input.Cursors.None;
+        // 同步隐藏原生窗口光标，避免触控提升为鼠标事件时闪现指针
+        try { SetCursor(IntPtr.Zero); } catch { }
+        _touchCursorHidden = true;
+    }
+
+    private void ScheduleTouchCursorRestore()
+    {
+        _touchCursorRestoreTimer.Stop();
+        _touchCursorRestoreTimer.Start();
+    }
+
+    private void ReleaseTouchCursor()
+    {
+        if (!_touchCursorHidden) return;
+        if (System.Windows.Input.Mouse.OverrideCursor == System.Windows.Input.Cursors.None)
+        {
+            System.Windows.Input.Mouse.OverrideCursor = null;
+        }
+        try { SetCursor(LoadCursor(IntPtr.Zero, IdcArrow)); } catch { }
+        _touchCursorHidden = false;
+    }
+
+    private void ApplyResponsiveLayout(double width, double height)
+    {
+        // 仅当窗口较窄且高度充足时垂直堆叠顶部卡片，避免内容在矮窗口中溢出；
+        // 窄且矮的窗口保持左右并排以确保日志区域仍然可见。
+        var compact = width < 960 && height >= 840;
+        if (_compactLayout == compact) return;
+        _compactLayout = compact;
+
+        // 通过 FindName 获取 XAML 中的命名元素，避免依赖设计器/旧增量生成的字段
+        var settingsCard = FindName("ServerSettingsCard") as Border;
+        var phoneCard = FindName("PhoneConnectCard") as Border;
+        if (settingsCard is not null && phoneCard is not null)
+        {
+            if (compact)
+            {
+                // 窄窗口：顶部两张卡片垂直堆叠
+                Grid.SetColumn(settingsCard, 0);
+                Grid.SetColumnSpan(settingsCard, 3);
+                Grid.SetRow(settingsCard, 0);
+                Grid.SetColumn(phoneCard, 0);
+                Grid.SetColumnSpan(phoneCard, 3);
+                Grid.SetRow(phoneCard, 1);
+                phoneCard.Margin = new Thickness(0, 12, 0, 0);
+            }
+            else
+            {
+                Grid.SetColumn(settingsCard, 0);
+                Grid.SetColumnSpan(settingsCard, 1);
+                Grid.SetRow(settingsCard, 0);
+                Grid.SetColumn(phoneCard, 2);
+                Grid.SetColumnSpan(phoneCard, 1);
+                Grid.SetRow(phoneCard, 0);
+                phoneCard.Margin = new Thickness(0);
+            }
+        }
+
+        if (FindName("AboutLinksGrid") is System.Windows.Controls.Primitives.UniformGrid linksGrid)
+        {
+            linksGrid.Columns = compact ? 1 : 2;
+        }
+    }
+
     private void LoadSettings()
     {
         try
@@ -370,17 +605,11 @@ public partial class MainWindow : Window
             _settings.Language = L10n.CurrentLang;
         }
 
-        // 环境变量优先级最高；未设置或无效时再回退到已保存目录与自动探测
-        var envRoot = ServerManager.DetectEnvironmentPortableRoot();
-        _environmentRoot = envRoot;
-        if (envRoot is not null)
+        // 工作目录为普通目录，任意位置均可；不要求包含 audio.cpp / server，也不被后端环境变量覆盖
+        var workspace = ServerManager.ResolveWorkspaceDir(_settings.PortableRootDir);
+        if (string.IsNullOrWhiteSpace(_settings.PortableRootDir) || !Directory.Exists(_settings.PortableRootDir))
         {
-            _settings.PortableRootDir = envRoot;
-        }
-        else
-        {
-            var detected = ServerManager.DetectPortableRoot(_settings.PortableRootDir);
-            if (detected is not null) _settings.PortableRootDir = detected;
+            _settings.PortableRootDir = workspace;
         }
     }
 
@@ -424,12 +653,16 @@ public partial class MainWindow : Window
         if (CmbBackend.SelectedItem is ComboBoxItem bi && bi.Tag is string backend) _settings.Backend = backend;
         if (CmbDownloadSource.SelectedItem is ComboBoxItem di && di.Tag is string dl) _settings.DownloadSource = dl;
         if (int.TryParse(TxtPort.Text.Trim(), out var port) && port is >= 1024 and <= 65535) _settings.Port = port;
+        else TxtPort.Text = _settings.Port.ToString();
         if (int.TryParse(TxtMaxTtsModels.Text.Trim(), out var maxTts) && maxTts is >= 0 and <= 16)
             _settings.MaxLoadedTtsModels = maxTts;
+        else TxtMaxTtsModels.Text = ServerManager.ResolveMaxLoadedTts(_settings).ToString();
         if (int.TryParse(TxtMaxAsrModels.Text.Trim(), out var maxAsr) && maxAsr is >= 0 and <= 16)
             _settings.MaxLoadedAsrModels = maxAsr;
+        else TxtMaxAsrModels.Text = ServerManager.ResolveMaxLoadedAsr(_settings).ToString();
         if (int.TryParse(TxtIdleUnloadMinutes.Text.Trim(), out var idleMinutes) && idleMinutes is >= 0 and <= 1440)
             _settings.IdleUnloadMinutes = idleMinutes;
+        else TxtIdleUnloadMinutes.Text = ServerManager.ResolveIdleUnloadMinutes(_settings).ToString();
         _settings.MinimizeToTrayOnClose = ChkMinimizeToTray.IsChecked == true;
         UpdateLanUrlBox();
         SaveSettings();
@@ -437,41 +670,84 @@ public partial class MainWindow : Window
 
     private void UpdateLanUrlBox()
     {
-        TxtLanUrl.Text = $"http://{ServerManager.GetLanIpAddress()}:{_settings.Port}";
+        // 局域网 IPv4 URL 始终显示；检测到可用局域网 IPv6 地址时额外显示带方括号的 IPv6 URL
+        TxtLanUrl.Text = ServerManager.FormatHttpUrl(ServerManager.GetLanIpAddress(), _settings.Port);
+        TxtLanUrl.ToolTip = TxtLanUrl.Text;
+        var ipv6 = ServerManager.GetLanIpv6Address();
+        if (!string.IsNullOrWhiteSpace(ipv6))
+        {
+            TxtLanUrlIpv6.Text = ServerManager.FormatHttpUrl(ipv6, _settings.Port);
+            TxtLanUrlIpv6.ToolTip = TxtLanUrlIpv6.Text;
+            LanIpv6Row.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TxtLanUrlIpv6.Text = string.Empty;
+            TxtLanUrlIpv6.ToolTip = null;
+            LanIpv6Row.Visibility = Visibility.Collapsed;
+        }
     }
 
-    private string ActiveModelsDir => ServerManager.ResolveModelsDir(_settings.PortableRootDir, _settings.ModelsDir);
-    private string ActiveVoiceDir => ServerManager.ResolveVoiceDir(_settings.PortableRootDir, _settings.VoiceDir);
+    // 工作目录为可自由选择的普通目录；服务程序目录、模型目录与参考音频目录均独立解析
+    private string ActiveWorkspaceDir => ServerManager.ResolveWorkspaceDir(_settings.PortableRootDir);
+    private string? ActiveServerRoot => ServerManager.ResolveServerRoot(ActiveWorkspaceDir);
+    private string ActiveModelsDir => string.IsNullOrWhiteSpace(_activeModelsDir)
+        ? ServerManager.ResolveModelsDir(ActiveWorkspaceDir, _settings.ModelsDir, null, ActiveServerRoot)
+        : _activeModelsDir;
+    private string ActiveVoiceDir => string.IsNullOrWhiteSpace(_activeVoiceDir)
+        ? ServerManager.ResolveVoiceDir(ActiveWorkspaceDir, _settings.VoiceDir, null, ActiveServerRoot)
+        : _activeVoiceDir;
+
+    private void UpdatePathInputs(string modelsDir, string voiceDir)
+    {
+        _displayedModelsDir = modelsDir;
+        _displayedVoiceDir = voiceDir;
+        _updatingPathInputs = true;
+        try
+        {
+            TxtModelsDir.Text = modelsDir;
+            TxtModelsDir.ToolTip = L10n.Format("msg.path_input_tooltip", ServerManager.EnvModelsDir, modelsDir);
+            TxtVoiceDir.Text = voiceDir;
+            TxtVoiceDir.ToolTip = L10n.Format("msg.path_input_tooltip", ServerManager.EnvVoiceDir, voiceDir);
+        }
+        finally
+        {
+            _updatingPathInputs = false;
+        }
+    }
 
     private void RefreshWorkspaceState()
     {
-        var rootValid = ServerManager.IsValidPortableRoot(_settings.PortableRootDir);
-        RootPathText.Text = rootValid ? _settings.PortableRootDir : L10n.Get("msg.root_not_found");
-        RootPathText.ToolTip = RootPathText.Text;
-        RootPathText.Foreground = rootValid
-            ? (System.Windows.Media.Brush)FindResource("TextPrimary")
-            : (System.Windows.Media.Brush)FindResource("AccentRed");
+        var workspaceDir = ActiveWorkspaceDir;
+        var serverRoot = ActiveServerRoot;
+        var serverExe = ServerManager.ResolveServerExePath(serverRoot);
+
+        // 运行/工作目录不再校验是否包含 audio.cpp / server，始终显示当前工作目录
+        RootPathText.Text = workspaceDir;
+        RootPathText.ToolTip = serverExe is null
+            ? workspaceDir + "\n" + L10n.Get("msg.server_not_found_tooltip")
+            : workspaceDir + "\n" + L10n.Format("header.server_tooltip", serverExe);
+        RootPathText.Foreground = (System.Windows.Media.Brush)FindResource("TextPrimary");
 
         _installedModels.Clear();
         _voices.Clear();
 
-        if (!rootValid)
+        if (serverRoot is not null)
         {
-            // 便携根目录无效时重置版本探测状态，界面回退到内置已验证版本号
+            UpdateBackendVersionInfo(serverRoot);
+        }
+        else
+        {
+            // 未检测到后端服务程序不影响模型与参考音色目录管理
             _detectedBackendVersion = null;
             AboutEngineBadge.Text = $"audio.cpp v{ModelCatalog.AuditedEngineVersion}";
-            NoModelsHint.Visibility = Visibility.Visible;
-            ModelsDirText.Text = string.Empty;
-            VoiceDirHintText.Text = L10n.Get("msg.select_root_first");
-            return;
         }
 
-        UpdateBackendVersionInfo();
-
-        var modelsDir = ActiveModelsDir;
-        var voiceDir = ActiveVoiceDir;
-        ModelsDirText.Text = L10n.Format("models.dir_label", modelsDir);
-        ModelsDirText.ToolTip = modelsDir;
+        _activeModelsDir = ServerManager.ResolveModelsDir(workspaceDir, _settings.ModelsDir, null, serverRoot);
+        _activeVoiceDir = ServerManager.ResolveVoiceDir(workspaceDir, _settings.VoiceDir, null, serverRoot);
+        var modelsDir = _activeModelsDir;
+        var voiceDir = _activeVoiceDir;
+        UpdatePathInputs(modelsDir, voiceDir);
         VoiceDirHintText.Text = L10n.Format("voices.dir_hint", voiceDir);
 
         var installed = ModelCatalog.ScanInstalledModels(modelsDir);
@@ -537,6 +813,13 @@ public partial class MainWindow : Window
             CmbTestVoice.SelectedItem = prevVoice;
         else if (_voices.Count > 0)
             CmbTestVoice.SelectedIndex = 0;
+
+        var scanSignature = $"{modelsDir}|{installed.Count}|{voiceDir}|{_voices.Count}";
+        if (!string.Equals(scanSignature, _loggedScanSignature, StringComparison.Ordinal))
+        {
+            _loggedScanSignature = scanSignature;
+            AppendLog(L10n.Format("msg.scan_summary", modelsDir, installed.Count, voiceDir, _voices.Count));
+        }
 
         UpdateLanUrlBox();
     }
@@ -786,10 +1069,10 @@ public partial class MainWindow : Window
         return task is "tts" or "clon" or "vdes";
     }
 
-    private void UpdateBackendVersionInfo()
+    private void UpdateBackendVersionInfo(string serverRoot)
     {
         // 探测后端实际版本并刷新关于页徽标；版本低于已验证版本时输出一次性警告日志
-        var detected = ServerManager.DetectBackendVersion(_settings.PortableRootDir);
+        var detected = ServerManager.DetectBackendVersion(serverRoot);
         var changed = !string.Equals(detected, _detectedBackendVersion, StringComparison.OrdinalIgnoreCase);
         _detectedBackendVersion = detected;
         AboutEngineBadge.Text = $"audio.cpp v{detected ?? ModelCatalog.AuditedEngineVersion}";
@@ -808,8 +1091,22 @@ public partial class MainWindow : Window
         BtnStart.IsEnabled = !running;
         BtnStop.IsEnabled = running;
         StatusText.Text = running ? L10n.Get("status.running") : L10n.Get("status.stopped");
-        StatusText.Foreground = (System.Windows.Media.Brush)FindResource(running ? "AccentGreen" : "AccentRed");
-        StatusBadge.Background = new SolidColorBrush(running ? System.Windows.Media.Color.FromRgb(220, 252, 231) : System.Windows.Media.Color.FromRgb(254, 226, 226));
+        var foreground = (System.Windows.Media.Brush)FindResource(running ? "AccentGreen" : "AccentRed");
+        var background = (System.Windows.Media.Brush)FindResource(running ? "AccentGreenSoft" : "AccentRedSoft");
+        var border = (System.Windows.Media.Brush)FindResource(running ? "AccentGreenBorder" : "AccentRedBorder");
+        StatusText.Foreground = foreground;
+        SetStatusDotBrush(foreground);
+        StatusBadge.Background = background;
+        StatusBadge.BorderBrush = border;
+    }
+
+    private void SetStatusDotBrush(System.Windows.Media.Brush brush)
+    {
+        // 通过 FindName 获取状态指示圆点，避免依赖 IDE/增量构建中的 XAML 生成字段
+        if (FindName("StatusDot") is System.Windows.Shapes.Ellipse dot)
+        {
+            dot.Fill = brush;
+        }
     }
 
     private void AppendLog(string line)
@@ -838,21 +1135,25 @@ public partial class MainWindow : Window
             Description = L10n.Get("msg.browse_root"),
             UseDescriptionForTitle = true
         };
-        if (Directory.Exists(_settings.PortableRootDir)) dlg.SelectedPath = _settings.PortableRootDir;
+        if (Directory.Exists(ActiveWorkspaceDir)) dlg.SelectedPath = ActiveWorkspaceDir;
         if (dlg.ShowDialog() == Forms.DialogResult.OK)
         {
-            // 选择 bin 目录或 exe 文件所在目录时统一归一化为 audio.cpp 运行根目录
-            var normalized = ServerManager.NormalizePortableRoot(dlg.SelectedPath);
+            // 工作目录可以是任意目录，不再要求其中包含 audio.cpp / audiocpp_server.exe
+            var normalized = ServerManager.NormalizeDirectoryPath(dlg.SelectedPath);
             if (normalized is null)
             {
-                System.Windows.MessageBox.Show(L10n.Get("msg.invalid_root"), L10n.Get("msg.invalid_dir_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                System.Windows.MessageBox.Show(L10n.Get("msg.invalid_workspace"), L10n.Get("msg.invalid_dir_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
             _settings.PortableRootDir = normalized;
-            _environmentRoot = null;
             SaveSettings();
             RefreshWorkspaceState();
-            AppendLog($"[INFO] Runtime dir: {_settings.PortableRootDir}");
+            AppendLog($"[INFO] Workspace dir: {ActiveWorkspaceDir}");
+            var serverExe = ServerManager.ResolveServerExePath(ActiveServerRoot);
+            if (serverExe is not null)
+            {
+                AppendLog($"[INFO] Server exe: {serverExe}");
+            }
         }
     }
 
@@ -872,18 +1173,22 @@ public partial class MainWindow : Window
     private async void StartServer_Click(object sender, RoutedEventArgs e)
     {
         ReadSettingsFromUi();
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir))
+        var serverRoot = ActiveServerRoot;
+        if (serverRoot is null)
         {
-            System.Windows.MessageBox.Show(L10n.Get("msg.select_root_first"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            System.Windows.MessageBox.Show(L10n.Get("msg.server_not_found_body"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         BtnStart.IsEnabled = false;
         StatusText.Text = L10n.Get("status.starting");
-        StatusText.Foreground = (System.Windows.Media.Brush)FindResource("AccentAmber");
-        StatusBadge.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(254, 243, 199));
+        var startingBrush = (System.Windows.Media.Brush)FindResource("AccentAmber");
+        StatusText.Foreground = startingBrush;
+        SetStatusDotBrush(startingBrush);
+        StatusBadge.Background = (System.Windows.Media.Brush)FindResource("AccentAmberSoft");
+        StatusBadge.BorderBrush = (System.Windows.Media.Brush)FindResource("AccentAmberBorder");
 
-        var ok = await _server.StartAsync(_settings.PortableRootDir, ActiveModelsDir, ActiveVoiceDir, _settings);
+        var ok = await _server.StartAsync(serverRoot, ActiveModelsDir, ActiveVoiceDir, _settings);
         UpdateRunningUi(_server.IsRunning);
         if (!ok && !_server.IsRunning)
         {
@@ -895,14 +1200,33 @@ public partial class MainWindow : Window
 
     private void OpenWebUi_Click(object sender, RoutedEventArgs e)
     {
-        var url = $"http://127.0.0.1:{_settings.Port}";
+        var url = ServerManager.FormatHttpUrl("127.0.0.1", _settings.Port);
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
     }
 
-    private void CopyLanUrl_Click(object sender, RoutedEventArgs e)
+    private async void CopyLanUrl_Click(object sender, RoutedEventArgs e)
     {
         System.Windows.Clipboard.SetText(TxtLanUrl.Text);
         AppendLog($"[INFO] Copied URL: {TxtLanUrl.Text}");
+        await ShowCopiedFeedbackAsync(BtnCopyLanUrl);
+    }
+
+    private async void CopyLanUrlIpv6_Click(object sender, RoutedEventArgs e)
+    {
+        System.Windows.Clipboard.SetText(TxtLanUrlIpv6.Text);
+        AppendLog($"[INFO] Copied IPv6 URL: {TxtLanUrlIpv6.Text}");
+        await ShowCopiedFeedbackAsync(BtnCopyLanUrlIpv6);
+    }
+
+    private static async Task ShowCopiedFeedbackAsync(System.Windows.Controls.Button button)
+    {
+        var copiedText = L10n.Get("api.copied");
+        button.Content = copiedText;
+        await Task.Delay(1200);
+        if (Equals(button.Content, copiedText))
+        {
+            button.Content = L10n.Get("api.copy_url");
+        }
     }
 
     private void CopyModelId_Click(object sender, RoutedEventArgs e)
@@ -937,7 +1261,9 @@ public partial class MainWindow : Window
         try
         {
             AppendLog($"[TEST] model={modelId}, voice={voice}");
-            var wavBytes = await _server.SynthesizeTestWavAsync(_settings.Port, modelId, voice, text);
+            // 后端仅监听内部端口，桌面端调用时直接使用该端口（外部客户端访问公共双栈端口）
+            var serverPort = _server.ActiveInternalPort > 0 ? _server.ActiveInternalPort : _settings.Port;
+            var wavBytes = await _server.SynthesizeTestWavAsync(serverPort, modelId, voice, text);
             AppendLog($"[TEST] OK ({wavBytes.Length / 1024.0:F1} KB)");
             using var ms = new MemoryStream(wavBytes);
             using var player = new SoundPlayer(ms);
@@ -958,12 +1284,6 @@ public partial class MainWindow : Window
     private async void ModelAction_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not System.Windows.Controls.Button { Tag: ModelEntry entry }) return;
-
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir))
-        {
-            System.Windows.MessageBox.Show(L10n.Get("msg.select_root_first"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
 
         if (entry.IsDownloading)
         {
@@ -1059,10 +1379,11 @@ public partial class MainWindow : Window
         if (Directory.Exists(ActiveModelsDir)) dlg.SelectedPath = ActiveModelsDir;
         if (dlg.ShowDialog() == Forms.DialogResult.OK)
         {
-            _settings.ModelsDir = dlg.SelectedPath;
+            _settings.ModelsDir = ServerManager.NormalizeDirectoryPath(dlg.SelectedPath) ?? dlg.SelectedPath;
             SaveSettings();
             RefreshWorkspaceState();
             AppendLog($"[INFO] Models dir: {ActiveModelsDir}");
+            LogEnvOverride(ServerManager.EnvModelsDir, ServerManager.DetectEnvironmentModelsDir());
         }
     }
 
@@ -1076,16 +1397,128 @@ public partial class MainWindow : Window
         if (Directory.Exists(ActiveVoiceDir)) dlg.SelectedPath = ActiveVoiceDir;
         if (dlg.ShowDialog() == Forms.DialogResult.OK)
         {
-            _settings.VoiceDir = dlg.SelectedPath;
+            _settings.VoiceDir = ServerManager.NormalizeDirectoryPath(dlg.SelectedPath) ?? dlg.SelectedPath;
             SaveSettings();
             RefreshWorkspaceState();
             AppendLog($"[INFO] Voice dir: {ActiveVoiceDir}");
+            LogEnvOverride(ServerManager.EnvVoiceDir, ServerManager.DetectEnvironmentVoiceDir());
         }
+    }
+
+    private void LogEnvOverride(string envName, string? envValue)
+    {
+        if (!string.IsNullOrWhiteSpace(envValue))
+        {
+            AppendLog(L10n.Format("msg.dir_env_override", envName, envValue));
+        }
+    }
+
+    private void ModelsDirInput_LostFocus(object sender, RoutedEventArgs e) => CommitModelsDirInput();
+
+    private void VoiceDirInput_LostFocus(object sender, RoutedEventArgs e) => CommitVoiceDirInput();
+
+    private void PathInput_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key != System.Windows.Input.Key.Enter) return;
+        if (ReferenceEquals(sender, TxtModelsDir)) CommitModelsDirInput();
+        else if (ReferenceEquals(sender, TxtVoiceDir)) CommitVoiceDirInput();
+        e.Handled = true;
+    }
+
+    private void CommitModelsDirInput()
+    {
+        if (_updatingPathInputs || _initializing) return;
+        var raw = TxtModelsDir.Text.Trim();
+        var normalized = string.IsNullOrWhiteSpace(raw) ? string.Empty : ServerManager.NormalizeDirectoryPath(raw);
+        if (!string.IsNullOrWhiteSpace(raw) && normalized is null)
+        {
+            AppendLog($"[ERROR] Invalid models dir: {raw}");
+            RefreshWorkspaceState();
+            return;
+        }
+        var value = normalized ?? string.Empty;
+        if (string.Equals(value, _displayedModelsDir, StringComparison.OrdinalIgnoreCase)) return;
+
+        _settings.ModelsDir = value;
+        SaveSettings();
+        RefreshWorkspaceState();
+        AppendLog($"[INFO] Models dir configured: {(string.IsNullOrEmpty(value) ? "<auto>" : value)} -> {ActiveModelsDir}");
+        LogEnvOverride(ServerManager.EnvModelsDir, ServerManager.DetectEnvironmentModelsDir());
+    }
+
+    private void CommitVoiceDirInput()
+    {
+        if (_updatingPathInputs || _initializing) return;
+        var raw = TxtVoiceDir.Text.Trim();
+        var normalized = string.IsNullOrWhiteSpace(raw) ? string.Empty : ServerManager.NormalizeDirectoryPath(raw);
+        if (!string.IsNullOrWhiteSpace(raw) && normalized is null)
+        {
+            AppendLog($"[ERROR] Invalid voice dir: {raw}");
+            RefreshWorkspaceState();
+            return;
+        }
+        var value = normalized ?? string.Empty;
+        if (string.Equals(value, _displayedVoiceDir, StringComparison.OrdinalIgnoreCase)) return;
+
+        _settings.VoiceDir = value;
+        SaveSettings();
+        RefreshWorkspaceState();
+        AppendLog($"[INFO] Voice dir configured: {(string.IsNullOrEmpty(value) ? "<auto>" : value)} -> {ActiveVoiceDir}");
+        LogEnvOverride(ServerManager.EnvVoiceDir, ServerManager.DetectEnvironmentVoiceDir());
+    }
+
+    private void ScanModelsDir_Click(object sender, RoutedEventArgs e)
+    {
+        var roots = ServerManager.GetDataScanRoots(ActiveWorkspaceDir, ActiveServerRoot);
+        var discovered = ServerManager.DiscoverModelsDir(roots);
+        var envDir = ServerManager.DetectEnvironmentModelsDir();
+        if (discovered is null)
+        {
+            AppendLog(L10n.Format("msg.scan_models_none", string.Join("; ", roots)));
+        }
+        else
+        {
+            AppendLog(L10n.Format("msg.scan_models_found", discovered.Path, discovered.ResourceCount));
+            if (envDir is null)
+            {
+                _settings.ModelsDir = ServerManager.NormalizeDirectoryPath(discovered.Path) ?? discovered.Path;
+                SaveSettings();
+            }
+            else
+            {
+                AppendLog(L10n.Format("msg.models_dir_from_env", envDir));
+            }
+        }
+        RefreshWorkspaceState();
+    }
+
+    private void ScanVoiceDir_Click(object sender, RoutedEventArgs e)
+    {
+        var roots = ServerManager.GetDataScanRoots(ActiveWorkspaceDir, ActiveServerRoot);
+        var discovered = ServerManager.DiscoverVoiceDir(roots);
+        var envDir = ServerManager.DetectEnvironmentVoiceDir();
+        if (discovered is null)
+        {
+            AppendLog(L10n.Format("msg.scan_voices_none", string.Join("; ", roots)));
+        }
+        else
+        {
+            AppendLog(L10n.Format("msg.scan_voices_found", discovered.Path, discovered.ResourceCount));
+            if (envDir is null)
+            {
+                _settings.VoiceDir = ServerManager.NormalizeDirectoryPath(discovered.Path) ?? discovered.Path;
+                SaveSettings();
+            }
+            else
+            {
+                AppendLog(L10n.Format("msg.voice_dir_from_env", envDir));
+            }
+        }
+        RefreshWorkspaceState();
     }
 
     private void OpenModelsDir_Click(object sender, RoutedEventArgs e)
     {
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir)) return;
         var dir = ActiveModelsDir;
         Directory.CreateDirectory(dir);
         Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
@@ -1093,7 +1526,6 @@ public partial class MainWindow : Window
 
     private void OpenVoiceDir_Click(object sender, RoutedEventArgs e)
     {
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir)) return;
         var dir = ActiveVoiceDir;
         Directory.CreateDirectory(dir);
         Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
@@ -1101,12 +1533,6 @@ public partial class MainWindow : Window
 
     private async void ImportVoice_Click(object sender, RoutedEventArgs e)
     {
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir))
-        {
-            System.Windows.MessageBox.Show(L10n.Get("msg.select_root_first"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
             Title = L10n.Get("msg.import_title"),
@@ -1119,7 +1545,10 @@ public partial class MainWindow : Window
         {
             try
             {
-                var outWav = await VoiceLibraryManager.ImportAudioAsync(_settings.PortableRootDir, ActiveVoiceDir, file);
+                var outWav = await VoiceLibraryManager.ImportAudioAsync(
+                    ActiveServerRoot,
+                    ActiveVoiceDir,
+                    file);
                 AppendLog($"[VOICE] Imported: {Path.GetFileName(outWav)}");
             }
             catch (Exception ex)
@@ -1133,7 +1562,6 @@ public partial class MainWindow : Window
 
     private void SavePrompts_Click(object sender, RoutedEventArgs e)
     {
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir)) return;
         VoicesGrid.CommitEdit(DataGridEditingUnit.Cell, true);
         VoicesGrid.CommitEdit(DataGridEditingUnit.Row, true);
         VoiceLibraryManager.SavePromptText(ActiveVoiceDir, _voices);
@@ -1169,9 +1597,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!ServerManager.IsValidPortableRoot(_settings.PortableRootDir))
+        var serverRoot = ActiveServerRoot;
+        if (serverRoot is null)
         {
-            System.Windows.MessageBox.Show(L10n.Get("msg.select_root_first"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            System.Windows.MessageBox.Show(L10n.Get("msg.server_not_found_body"), L10n.Get("msg.notice"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -1193,11 +1622,11 @@ public partial class MainWindow : Window
             int targetPort;
             if (_server.IsRunning)
             {
-                targetPort = _settings.Port;
+                targetPort = _server.ActiveInternalPort > 0 ? _server.ActiveInternalPort : _settings.Port;
             }
             else
             {
-                tempSession = await _server.StartTemporaryAsrSessionAsync(_settings.PortableRootDir, ActiveVoiceDir, _settings, asrInfo);
+                tempSession = await _server.StartTemporaryAsrSessionAsync(serverRoot, ActiveVoiceDir, _settings, asrInfo);
                 targetPort = tempSession.Port;
             }
 
